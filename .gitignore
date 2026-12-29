@@ -1,0 +1,23 @@
+*.iml
+.gradle
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+/.idea/
+.kotlin/
+*.apk
+*.aab
+
+# Local configuration and signing material
+google-services.json
+*.jks
+*.keystore
+keystore.properties
+key.properties
+.env
+.env.*
+!.env.example
+*firebase-adminsdk*.json

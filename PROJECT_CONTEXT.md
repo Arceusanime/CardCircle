@@ -1,0 +1,66 @@
+# CardCircle project context
+Android phases 0 through 6 complete. Phase 7 approved, workflow review in progress. Task 5.1 complete. Owner confirmed Task 5.2 rules publication. Task 5.3 synthetic wallet installed. One masked card visible on device. The same card loaded after a cold restart. Task 5.4 installed. Device prompt cancellation verified. Owner confirmed authenticated reveal. Task 5.5 complete. Owner editing and freeze controls installed. See docs/PHASE_5_CARDS.md. Task 4.1 complete. All 13 decisions recorded in docs/PHASE_4_CIRCLES.md. Owner confirmed Task 4.2 publication. Task 4.3 complete. Task 4.4 sender confirmed. Task 4.5 delivery confirmed by recipient, acceptance confirmed by live creator roster. Joined circles verified on recipient device. Task 4.6 rules published and creator interface verified. Task 4.7 contextual navigation installed and tested. Task 4.8 complete. Phase 5 proposal is synthetic card management. Task 3.1 complete by owner confirmation of cardcircle-8ab81 on Spark. Task 3.2 complete. Firebase App and Auth initialized on Android. Task 3.3 complete. Verified mandatory Google sign-in and session restoration on Android. Task 3.4 complete. Task 3.5 complete. Task 3.6 complete. Owner confirmed profile edits and device lock work. Tasks 3.7 and 3.8 complete. Owner confirmed sign-out and reauthentication. Public IDs use CC- followed by eight random uppercase letters or digits. Owner confirmed Firestore setup. Firestore assignment, profile display, clipboard copy and cold restart verified on device. Android application ID and namespace are com.slabs.cardcircle. Root documents supersede earlier drafts.
+
+## Product
+Academic Android app for private friends and family circles. iOS later. One Google identity and stable public CardCircle ID per user. Each user can create circles and join others. Circle administration belongs to the creator within that circle. Only the creator may link their own synthetic cards. Members can share their own cards in circles they create.
+
+## Modules and workflow
+Profile, invitations, membership, synthetic cards, requests, approvals, simulated transactions, repayment tracking and activity. A request identifies the circle, card, requester, positive amount in INR paise, reason and return date. Mask details until approved. Only the approved requester may reveal the synthetic details during the grant. Access lasts 24 hours from trusted approval time, independent of repayment. Deny at expiry and on revocation or loss of membership. Recheck on every protected operation. Keep revealed details out of persistent caches and logs.
+Only explicitly labeled non-payable cards and simulated transactions are in scope. Never collect bank OTPs, real card credentials or invented balances. Each simulated purchase requires a separate in-app decision by the authenticated card owner on the exact amount and merchant. Recheck grant validity at decision time. Reject altered or replayed requests. Only an approved purchase counts as usage. No OTP imitation.
+
+## Architecture and interfaces
+Kotlin, Jetpack Compose, Clean Architecture, MVVM, Hilt, SOLID and feature packages. Reusable UI, typed states, centralized errors, use cases for business rules, repository interfaces and data adapters. Plan versioned migrations and automated tests with each change. Firebase Spark with Google sign-in through Firebase Authentication and Cloud Firestore protected by Security Rules. No endpoints deployed.
+Logical records include users, circles, memberships, invitations, cards, circle-card links, requests, grants, transactions, repayments and events. Separate public metadata from restricted demo details. Public IDs allow invitations only. Enforce identity, ownership and transitions at the trusted data boundary. Use atomic decisions to reject duplicate approvals.
+Operations include sign-in, profile lookup, invite/accept/remove, link/unlink, submit/decide, reveal/revoke, record simulated purchase and confirm repayment. Use Firebase SDK operations through repositories. Detailed document paths and rules await implementation review.
+## Design
+References reviewed: Kuvera family accounts and CRED card management. Proposal for review: identify the circle and owner on shared cards, distinguish access requests from purchase approvals, and separate access expiry from repayment dates. Theme can follow Android or use Light or Dark. System is the initial default. High visual polish, custom dimensional artwork and motion are requested. Current type uses platform families pending font assets.
+
+
+
+DesignTokens.kt defines 8/16/24/32 dp spacing, 52 dp minimum buttons, 60 dp option rows, 20/32 dp rounding, 4/12 dp elevation, 40/30 sp serif headings and 16/15 sp sans-serif body and label styles.
+
+Shared Compose components live in core/ui/components. Actions.kt defines primary, secondary, outlined and circular actions. Surfaces.kt contains the floating panel, action sheet, heading, selectable row, input and loading/empty states. Callers own input and selection state.
+
+DemoCardStack renders one non-payable face with decorative layers. DemoCardFace accepts digit-free display labels and an optional four-digit ending. The landing illustration is fully masked. No card records or payments are represented.
+
+Navigation uses Compose saveable state with four top-level destinations, a separate search sheet and profile/theme sheets. Search filters screen labels only. Cards displays non-payable artwork. Circles and Requests are informational until their feature phases.
+Tab content crossfades over 190 ms. Buttons and menu rows scale to 96% on press. Android handles selection ticks through performHapticFeedback and system preferences.
+MainActivity renders LoginScreen until LoginViewModel observes a Google-linked Firebase user. Credential Manager requests a Google ID token using the generated web client. The Activity owns the chooser. LoginViewModel depends on AuthRepository. Hilt provides FirebaseAuth and FirebaseAuthRepository as singletons. The repository exchanges the token and translates Firebase failures into AppError. The app does not log tokens or save them in preferences.
+Identity records use accountIds/{uid} with only code and reservedIds/{code} with only uid. The root firestore.rules file enforces paired creates for Google accounts. Clients can only read their own account mapping.
+IdentityViewModel observes Google account changes. FirestoreIdentityRepository uses an online transaction to read the existing ID or create both records. Only confirmed values appear in Profile and settings. Rejected claims have three attempts total. Offline failures offer manual retry.
+Private profile uses users/{uid} with displayName only. See ADR 015 and 016 for approved profile and lock behavior. App lock defaults off. Android strong biometrics or device credentials protect enable, disable and unlock. LockSession uses elapsed realtime across stops and locks at 30 seconds. Device-only preference excluded from backup.
+The CardCircle logo uses two nested C shapes and a small card. The Android launcher and Compose demo artwork share cardcircle_mark.xml.
+Profile and settings includes a sign-out confirmation. Firebase sign-out applies to this device. Credential Manager cleanup follows with a timeout. Device lock and appearance settings persist independently of the account.
+Phase 5 Task 5.6 installed. Cards > Shared manages creator links and shows member previews. Live cross-account verification pending.
+Phase 5 Home uses a cyclic wallet deck and live counts for active cards, frozen cards, owned plus joined circles and pending invitations. Owner confirmed name rules published. Signed-in clients sync their own saved display name, defaulting to their Google name. Reads require a shared active circle or pending invitation.
+First-time Google users review their photo and email and confirm or edit the prefilled display name before Home. Returning users skip this review.
+Home shows the same overlapping wallet layout as Cards and supports a fan gesture on the front card. Tapping opens Cards.
+Home and collapsed Cards show up to three progressively narrower cards. Swipe through the full wallet, or expand Cards for management.
+Home bell opens Pending invitations. The dot reflects pending incoming invitations only. Theme and card controls unchanged.
+Phase 5 notification change approved. Target is a dedicated Notifications screen with persistent recipient history, unread dot, event navigation and a brush for Mark all as read. Local rules use notifications/{recipientCode}/items/{eventId}, with readAt absent until opened or marked. The Home bell opens Notifications and displays unread activity separately from pending invitations. The brush marks all loaded unread items. Opening an item marks only that item and routes to the relevant section.
+Phase 5 archive UI installed. Android requires confirmation and device authentication. Owner confirmed publication of the 470-line rules including archive unlink enforcement.
+Phase 6 covers synthetic card requests, owner decisions, 24-hour time-limited access, revocation, history and notifications. Payment authorization remains a separate later phase.
+
+Phase 6.1 approved. Keep All, Pending and Expired tabs with invitation and card filters and Sent/Received labels. Allow one pending or active request per member and card across circles. Members can cancel pending requests and reapply after closure. Freeze, unlink and membership loss permanently end affected access and requests. Require fresh device authentication for approval and each reveal. Rejection and revocation take effect immediately.
+
+6.3 local schema adds frozenAt on wallet freeze and linkedAt on new card links. Existing links remain readable. Future grant checks must compare request time with these boundaries and membership joinedAt. Member detail access remains disabled.
+
+6.4 local rules | accessRequests/{id} retains terms, issuedAt, status and decision timestamps. accessHeads/{cardId}_{memberCode} points to the newest request across circles. Write both atomically. returnAt is midnight IST starting the chosen day. Authorization checks server time, membership, link and freeze history on direct demo detail reads. Expiry is derived, never written by a client. Device authentication remains an Android responsibility.
+
+6.5a local changes | Owner sets a simulated card limit in integer paise on Add or Edit. Existing cards have no implicit limit. A shared card should expose only the available request amount. Pending requests reserve nothing. Approval must reserve the exact requested amount across all circles.
+
+6.5b-c | Private wallet reservedPaise defaults to zero. reservationId binds a single approval or release to its exact delta. Only an approved request with held=true can authorize detail access. Preview availablePaise is optional for legacy entries and verified against limit less reservations. All money is synthetic.
+
+6.5d-e | Owner refresh on foreground and Requests processes inactive holds individually. Access notifications use requestId_kind as document ID and contain circle and actor metadata. Firestore requires a matching unread notification for creation, approval, rejection, cancellation and revocation. The release of an inactive reservation is silent.
+
+Phase 6 Android | Shared card request form, Card requests and Invitations filters, sent/received history, consent actions, owner release sync and member reveal implemented. Member reveal checks the current head, masked preview and server-confirmed details after fresh device authentication. A secure dialog clears on pause. All details synthetic. Payments remain out of scope.
+
+Android Phase 6 completed on 2026-12-29. The two-account demo workflow was exercised through revocation and full limit restoration. Phase 7 approved on 2026-12-29.
+
+2026-12-29 | Phase 7.1 workflow review. Current cleanup releases the full grant. Before simulated spending, distinguish unused reservations from unpaid purchases and update release, archive and membership rules. Awaiting owner decisions on transaction and repayment behavior. No app or Firebase changes.
+
+2026-12-29 | 7.1 decisions recorded in DECISION_LOG.md. Local Kotlin domain logic distinguishes unused grant reservations from outstanding purchases. Approval matches the exact payment, merchant, amount, member, owner and grant. Phase 6 is still the installed workflow.
+
+Phase 7.4 | transactions records participant decisions. paymentHeads enforces one pending payment per grant. accessRequests tracks spent and repaid paise. walletCards tracks unused reservations and outstanding debt. settlementHolds protects circle membership. debtPairs stores sorted open deadlines across circles for each member and owner. Approval and notification writes must be atomic.
+Numeric demos use DEMO- plus eight zeros and eight digits, SIM-MM/YY, SIM- plus three digits and a private holder. Existing alphanumeric demo documents remain valid. The client still creates legacy cards until form and repository integration.
+Security roadmap | Application-level encryption of restricted synthetic details and secure sharing are planned. Current writes use readable Firestore fields. The numeric demo rules validate those fields and will need revision for ciphertext.

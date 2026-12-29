@@ -1,0 +1,795 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function googleUser() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    function validCode(code) {
+      return code is string && code.matches('^CC-[A-Z0-9]{8}$');
+    }
+
+    function newReservation(code, uid) {
+      let path = /databases/$(database)/documents/reservedIds/$(code);
+      return !exists(path) && getAfter(path).data.uid == uid;
+    }
+
+    function newAccount(uid, code) {
+      let path = /databases/$(database)/documents/accountIds/$(uid);
+      return !exists(path) && getAfter(path).data.code == code;
+    }
+
+    match /accountIds/{uid} {
+      allow get: if googleUser() && request.auth.uid == uid;
+      allow create: if googleUser() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['code'])
+        && validCode(request.resource.data.code)
+        && newReservation(request.resource.data.code, uid);
+    }
+
+    match /reservedIds/{code} {
+      allow create: if googleUser() && validCode(code)
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid
+        && newAccount(request.auth.uid, code);
+    }
+
+    // Google account details and creation time stay in Firebase Authentication.
+    match /users/{uid} {
+      function ownsProfile() {
+        return googleUser() && request.auth.uid == uid;
+      }
+
+      function validProfile(data) {
+        return data.keys().hasOnly(['displayName'])
+          && data.displayName is string
+          && data.displayName.matches('^[^\\p{C}\\p{Zl}\\p{Zp}]*[^\\p{C}\\p{Z}][^\\p{C}\\p{Zl}\\p{Zp}]*$');
+      }
+
+      allow get: if ownsProfile();
+      allow create, update: if ownsProfile() && validProfile(request.resource.data);
+    }
+
+    function me() {
+      return get(/databases/$(database)/documents/accountIds/$(request.auth.uid)).data.code;
+    }
+    function circlePath(id) {
+      return /databases/$(database)/documents/circles/$(id);
+    }
+    function memberPath(id, code) {
+      return /databases/$(database)/documents/circleMembers/$(id + '_' + code);
+    }
+    function invitePath(id, code) {
+      return /databases/$(database)/documents/circleInvites/$(id + '_' + code);
+    }
+    function capacityPath(id) {
+      return /databases/$(database)/documents/circleCapacity/$(id);
+    }
+    function slotPath(slot) {
+      return /databases/$(database)/documents/accountIds/$(request.auth.uid)/circleSlots/$(slot);
+    }
+    function holdPath(id) {
+      return /databases/$(database)/documents/settlementHolds/$(id);
+    }
+    function active(id) {
+      return get(circlePath(id)).data.status == 'active'
+        && getAfter(circlePath(id)).data.status == 'active';
+    }
+    function validId(id) {
+      return id is string && id.matches('^[A-Za-z0-9]{20}$');
+    }
+    function validSlot(slot) {
+      return slot in ['1','2','3','4','5'];
+    }
+
+    // Check the final state of the other four slots, including concurrent batch writes.
+    function nameKey(name) {
+      return name.replace('^[\\s\\p{Z}]+|[\\s\\p{Z}]+$', '').lower();
+    }
+    function differentName(slot, key) {
+      let link = getAfter(slotPath(slot));
+      return link == null || nameKey(getAfter(circlePath(link.data.circleId)).data.name) != key;
+    }
+    function uniqueName(c) {
+      let key = nameKey(c.name);
+      return key.size() > 0
+        && (c.slot == '1' || differentName('1', key))
+        && (c.slot == '2' || differentName('2', key))
+        && (c.slot == '3' || differentName('3', key))
+        && (c.slot == '4' || differentName('4', key))
+        && (c.slot == '5' || differentName('5', key));
+    }
+
+    match /accountIds/{uid}/circleSlots/{slot} {
+      function owner() {
+        return googleUser() && request.auth.uid == uid;
+      }
+      function bindsNewCircle(id) {
+        let circle = getAfter(circlePath(id)).data;
+        return !exists(circlePath(id)) && circle.creatorCode == me() && circle.slot == slot && uniqueName(circle);
+      }
+      allow read: if owner();
+      allow create: if owner() && validSlot(slot)
+        && request.resource.data.keys().hasOnly(['circleId'])
+        && validId(request.resource.data.circleId)
+        && bindsNewCircle(request.resource.data.circleId);
+      allow delete: if owner()
+        && get(circlePath(resource.data.circleId)).data.status == 'active'
+        && getAfter(circlePath(resource.data.circleId)).data.status == 'archived';
+    }
+
+    match /circles/{id} {
+      function validEdit(old, next) {
+        return old.status == 'active'
+          && next.diff(old).affectedKeys().hasOnly(['name','description','iconKey'])
+          && next.name is string && next.name.matches('.*[^\\s\\p{Z}].*')
+          && next.get('description','') is string
+          && next.iconKey is string && next.iconKey.matches('^[a-z][a-z0-9_]*$')
+          && (next.name == old.name || uniqueName(next));
+      }
+      allow update: if googleUser() && resource.data.creatorCode == me()
+        && validEdit(resource.data, request.resource.data);
+      function validCreation(c) {
+        return validId(id) && c.creatorCode == me() && validSlot(c.slot)
+          && c.keys().hasOnly(['creatorCode','slot','name','description','iconKey','createdAt','status'])
+          && c.name is string && c.name.matches('.*[^\\s\\p{Z}].*')
+          && c.get('description','') is string
+          && c.iconKey is string && c.iconKey.matches('^[a-z][a-z0-9_]*$')
+          && c.status == 'active' && c.createdAt == request.time
+          && !exists(slotPath(c.slot)) && getAfter(slotPath(c.slot)).data.circleId == id
+          && getAfter(memberPath(id, c.creatorCode)).data.status == 'active'
+          && getAfter(capacityPath(id)).data.seats.size() == 0;
+      }
+      allow get: if googleUser() && (resource.data.creatorCode == me()
+        || (resource.data.status == 'active' && get(memberPath(id, me())).data.status == 'active'));
+      allow list: if googleUser() && resource.data.creatorCode == me();
+      allow create: if googleUser() && validCreation(request.resource.data);
+      allow update: if googleUser() && resource.data.creatorCode == me()
+        && resource.data.status == 'active' && request.resource.data.status == 'archived'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','archivedAt'])
+        && request.resource.data.archivedAt == request.time && (!existsAfter(holdPath(id)) || getAfter(holdPath(id)).data.members.size() == 0)
+        && get(slotPath(resource.data.slot)).data.circleId == id
+        && !existsAfter(slotPath(resource.data.slot));
+    }
+
+    // A single blind field update claims or releases one seat. No invitee needs
+    // to read this document. The creator is always the tenth, dedicated seat.
+    match /circleCapacity/{id} {
+      function validSeatChange(next, code) {
+        let after = getAfter(memberPath(id, code)).data;
+        let before = resource.data.seats;
+        return validCode(code) && next.keys().hasOnly(['seats','changedCode'])
+          && next.seats is map && next.seats.size() <= 9
+          && next.seats.diff(before).affectedKeys().hasOnly([code])
+          && code != after.creatorCode && active(id)
+          && ((!(code in before) && next.seats.get(code, false) == true
+               && me() == code && after.status == 'active' && after.joinedAt == request.time)
+            || (code in before && !(code in next.seats)
+               && (me() == code || me() == after.creatorCode)
+               && after.status in ['left','removed'] && after.changedAt == request.time));
+      }
+      allow get: if googleUser() && get(circlePath(id)).data.creatorCode == me();
+      allow create: if googleUser() && validId(id) && !exists(circlePath(id))
+        && getAfter(circlePath(id)).data.creatorCode == me()
+        && request.resource.data == {'seats': {}};
+      allow update: if googleUser() && validSeatChange(request.resource.data, request.resource.data.changedCode);
+    }
+
+    match /circleMembers/{key} {
+      function validJoin(m) {
+        let id = m.circleId;
+        let code = m.memberCode;
+        let circle = getAfter(circlePath(id)).data;
+        return validId(id) && code == me() && key == id + '_' + code
+          && m.keys().hasOnly(['circleId','memberCode','creatorCode','joinedAt','status'])
+          && m.status == 'active' && m.joinedAt == request.time
+          && circle.status == 'active' && circle.creatorCode == m.creatorCode
+          && ((code == m.creatorCode && !exists(circlePath(id)))
+            || (code != m.creatorCode && get(invitePath(id, code)).data.status == 'pending'
+              && getAfter(invitePath(id, code)).data.status == 'accepted'
+              && !(code in get(capacityPath(id)).data.seats)
+              && getAfter(capacityPath(id)).data.seats[code] == true));
+      }
+      function settled(id, code) {
+        return !existsAfter(holdPath(id)) || !(code in getAfter(holdPath(id)).data.members);
+      }
+      function change(m, next) {
+        let code = m.memberCode;
+        let id = m.circleId;
+        return code != m.creatorCode && active(id)
+          && next.diff(m).affectedKeys().hasOnly(['status','changedAt'])
+          && next.changedAt == request.time
+          && ((me() == m.creatorCode && m.status == 'active' && next.status == 'revoked')
+            || (m.status in ['active','revoked'] && settled(id, code)
+              && ((me() == m.creatorCode && next.status == 'removed')
+                || (me() == code && next.status == 'left'))
+              && code in get(capacityPath(id)).data.seats
+              && !(code in getAfter(capacityPath(id)).data.seats)));
+      }
+      allow read: if googleUser() && (resource.data.memberCode == me() || resource.data.creatorCode == me());
+      allow create: if googleUser() && validJoin(request.resource.data);
+      allow update: if googleUser() && (resource.data.status in ['left','removed']
+        ? validJoin(request.resource.data) : change(resource.data, request.resource.data));
+    }
+
+    match /circleInvites/{key} {
+      function expired(i) {
+        return request.time >= i.issuedAt + duration.value(7, 'd');
+      }
+      function canIssue(i) {
+        let id = i.circleId;
+        let code = i.recipientCode;
+        let circle = get(circlePath(id)).data;
+        return validId(id) && validCode(code) && key == id + '_' + code
+          && i.keys().hasOnly(['creatorCode','recipientCode','circleId','name','iconKey','issuedAt','status'])
+          && i.creatorCode == me() && circle.creatorCode == me() && code != me()
+          && i.name == circle.name && i.iconKey == circle.iconKey
+          && i.status == 'pending' && i.issuedAt == request.time && active(id)
+          && exists(/databases/$(database)/documents/reservedIds/$(code))
+          && get(capacityPath(id)).data.seats.size() < 9
+          && getAfter(capacityPath(id)).data.seats.size() < 9
+          && !(code in get(capacityPath(id)).data.seats);
+      }
+      function decide(i, next) {
+        let member = memberPath(i.circleId, i.recipientCode);
+        return i.status == 'pending' && !expired(i) && active(i.circleId)
+          && next.diff(i).affectedKeys().hasOnly(['status','decidedAt','decisionFor'])
+          && next.decisionFor == i.issuedAt && next.decidedAt == request.time
+          && ((me() == i.creatorCode && next.status == 'cancelled')
+            || (me() == i.recipientCode && (next.status == 'declined'
+              || (next.status == 'accepted' && getAfter(member).data.status == 'active'
+                && getAfter(member).data.joinedAt == request.time))));
+      }
+      allow read: if googleUser() && (resource.data.recipientCode == me() || resource.data.creatorCode == me());
+      allow create: if googleUser() && canIssue(request.resource.data);
+      allow update: if googleUser() && (request.resource.data.status == 'pending'
+        ? ((resource.data.status != 'pending' || expired(resource.data)) && canIssue(request.resource.data))
+        : decide(resource.data, request.resource.data));
+    }
+
+    // Phase 5. A slot, wallet record and immutable DEMO details are created together.
+    function walletPath(id) {
+      return /databases/$(database)/documents/walletCards/$(id);
+    }
+    function detailsPath(id) {
+      return /databases/$(database)/documents/demoDetails/$(id);
+    }
+    function cardSlotPath(slot) {
+      return /databases/$(database)/documents/accountIds/$(request.auth.uid)/cardSlots/$(slot);
+    }
+    function cardStyle(c) {
+      return c.nickname is string
+        && c.nickname.matches('^[^\\p{C}\\p{N}\\p{Zl}\\p{Zp}]*\\p{L}[^\\p{C}\\p{N}\\p{Zl}\\p{Zp}]*$')
+        && c.finish in ['graphite','platinum','gold','rose_gold','midnight_blue'];
+    }
+    // Split the five checks across the mandatory pair of writes to stay below
+    // the per-write document access budget. Check links before this commit.
+    function unlinkedInSlot(slot, id) {
+      let owned = get(slotPath(slot));
+      return owned == null || !exists(linkPath(owned.data.circleId, id));
+    }
+    match /accountIds/{uid}/cardSlots/{slot} {
+      function ownSlot() {
+        return googleUser() && request.auth.uid == uid;
+      }
+      function bound(id) {
+        let c = getAfter(walletPath(id)).data;
+        return validId(id) && !exists(walletPath(id)) && c.ownerCode == me() && c.slot == slot;
+      }
+      allow read: if ownSlot();
+      allow create: if ownSlot() && slot.matches('^([1-9]|10)$')
+        && request.resource.data.keys().hasOnly(['cardId']) && bound(request.resource.data.cardId);
+      allow delete: if ownSlot()
+        && get(walletPath(resource.data.cardId)).data.status in ['active','frozen']
+        && getAfter(walletPath(resource.data.cardId)).data.status == 'archived'
+        && unlinkedInSlot('3', resource.data.cardId)
+        && unlinkedInSlot('4', resource.data.cardId)
+        && unlinkedInSlot('5', resource.data.cardId);
+    }
+    match /walletCards/{id} {
+      function validLimit(c) {
+        return c.limitPaise is int && c.limitPaise > 0
+          && c.limitPaise - c.get("outstandingPaise",0) >= c.get("reservedPaise",0);
+      }
+      function newCard(c) {
+        return validId(id) && c.ownerCode == me() && c.slot is string && c.slot.matches('^([1-9]|10)$')
+          && c.keys().hasOnly(['ownerCode','nickname','finish','ending','slot','status','createdAt','limitPaise'])
+          && validLimit(c)
+          && cardStyle(c) && c.ending is string && c.ending.matches('^[0-9]{4}$')
+          && c.status == 'active' && c.createdAt == request.time
+          && !exists(cardSlotPath(c.slot)) && getAfter(cardSlotPath(c.slot)).data.cardId == id
+          && !exists(detailsPath(id)) && existsAfter(detailsPath(id));
+      }
+      // One request per wallet mutation. Both documents verify the same transition.
+      function reservation(old,next) {
+        let path = accessPath(next.reservationId);
+        let before = get(path).data;
+        let after = getAfter(path).data;
+        let held = old.get("reservedPaise",0);
+        return next.diff(old).affectedKeys().hasOnly(["reservationId","reservedPaise"])
+          && validId(next.reservationId) && before.cardId == id && before.ownerCode == me()
+          && next.reservedPaise is int && next.reservedPaise >= 0 && validLimit(next)
+          && ((before.status == "pending" && after.status == "approved"
+              && next.reservedPaise - held == before.amountPaise)
+            || (before.status == "approved" && before.get("held",false) == true
+              && after.status in ["released","revoked"]
+              && held - next.reservedPaise == unused(before)));
+      }
+      function changeCard(old, next) {
+        let changed = next.diff(old).affectedKeys();
+        return old.status in ['active','frozen'] && (
+          (changed.hasOnly(['nickname','finish','limitPaise']) && cardStyle(next) && validLimit(next))
+          || (changed.hasOnly(['status']) && next.status == 'active')
+          || (changed.hasOnly(['status','frozenAt']) && old.status == 'active'
+            && next.status == 'frozen' && next.frozenAt == request.time)
+          || (changed.hasOnly(['status','archivedAt']) && next.status == 'archived'
+            && old.get("outstandingPaise",0) == 0
+            && next.archivedAt == request.time && get(cardSlotPath(old.slot)).data.cardId == id
+            && !existsAfter(cardSlotPath(old.slot))
+            && unlinkedInSlot('1', id) && unlinkedInSlot('2', id)));
+      }
+      allow read: if googleUser() && resource.data.ownerCode == me();
+      allow create: if googleUser() && newCard(request.resource.data);
+      allow update: if googleUser() && resource.data.ownerCode == me()
+        && (request.resource.data.diff(resource.data).affectedKeys().hasAny(["transactionId"])
+          ? postedCard(resource.data, request.resource.data,id)
+          : changeCard(resource.data, request.resource.data) || reservation(resource.data, request.resource.data));
+    }
+    function accessPath(id) {
+      return /databases/$(database)/documents/accessRequests/$(id);
+    }
+    function headPath(card, member) {
+      return /databases/$(database)/documents/accessHeads/$(card + '_' + member);
+    }
+    function eligible(r) {
+      let c = get(walletPath(r.cardId)).data;
+      let m = get(memberPath(r.circleId,r.memberCode)).data;
+      let link = linkPath(r.circleId,r.cardId);
+      return c.ownerCode == r.ownerCode && c.status == 'active'
+        && c.get('frozenAt',timestamp.value(0)) < r.issuedAt
+        && m.status == 'active' && m.joinedAt <= r.issuedAt
+        && get(circlePath(r.circleId)).data.status == 'active'
+        && exists(link) && get(link).data.get('linkedAt',timestamp.value(0)) <= r.issuedAt;
+    }
+    function fitsLimit(r) {
+      let c = getAfter(walletPath(r.cardId)).data;
+      return r.amountPaise <= c.get("limitPaise",0) - c.get("reservedPaise",0) - c.get("outstandingPaise",0);
+    }
+    function pending(r) {
+      return r.status == 'pending' && request.time < r.issuedAt + duration.value(24,'h')
+        && request.time < r.returnAt + duration.value(24,'h');
+    }
+    function granted(r) {
+      return r.status == 'approved' && r.get('held',false) == true && request.time < r.decidedAt + duration.value(24,'h');
+    }
+    function live(r) {
+      return (pending(r) || granted(r)) && eligible(r);
+    }
+    function memberGrant(card) {
+      let id = get(headPath(card,me())).data.requestId;
+      let r = get(accessPath(id)).data;
+      return r.cardId == card && r.memberCode == me() && granted(r) && eligible(r);
+    }
+    match /accessHeads/{key} {
+      function fresh(h) {
+        let path = accessPath(h.requestId);
+        let r = getAfter(path).data;
+        return h.keys().hasOnly(['requestId']) && validId(h.requestId) && !exists(path)
+          && r.memberCode == me() && key == r.cardId + '_' + r.memberCode;
+      }
+      allow get: if googleUser() && key.matches('^[A-Za-z0-9]{20}_' + me() + '$');
+      allow create: if googleUser() && fresh(request.resource.data);
+      allow update: if googleUser() && fresh(request.resource.data)
+        && !live(get(accessPath(resource.data.requestId)).data);
+    }
+    match /accessRequests/{id} {
+      function notified(code,kind) {
+        let path = /databases/$(database)/documents/notifications/$(code)/items/$(id + "_" + kind);
+        return getAfter(path).data.kind == kind && getAfter(path).data.createdAt == request.time;
+      }
+      function validReturn(t) {
+        let offset = duration.value(330,'m');
+        let today = (request.time + offset).date() - offset;
+        return t is timestamp && (t + offset).date() == t + offset
+          && t > today && t <= today + duration.value(90,'d');
+      }
+      function submit(r) {
+        return r.keys().hasOnly(['cardId','circleId','memberCode','ownerCode','amountPaise',
+            'reason','returnAt','issuedAt','status'])
+          && validId(id) && validId(r.cardId) && validId(r.circleId)
+          && r.memberCode == me() && r.ownerCode != me()
+          && r.status == 'pending' && r.issuedAt == request.time
+          && r.amountPaise is int && r.amountPaise >= 1 && r.amountPaise <= 10000000
+          && r.reason is string && r.reason.size() <= 200 && r.reason.trim().size() > 0
+          && validReturn(r.returnAt) && eligible(r) && fitsLimit(r)
+          && getAfter(headPath(r.cardId,r.memberCode)).data.requestId == id
+          && notified(r.ownerCode,"access_pending") && currentWithOwner(r);
+      }
+      function paired(r,delta) {
+        let path = walletPath(r.cardId);
+        let next = getAfter(path).data;
+        return next.reservationId == id
+          && next.reservedPaise - get(path).data.get("reservedPaise",0) == delta;
+      }
+      function decide(r,n) {
+        let changed = n.diff(r).affectedKeys();
+        return r.status == "pending" && pending(r) && eligible(r)
+          && get(headPath(r.cardId,r.memberCode)).data.requestId == id
+          && n.decidedAt == request.time
+          && ((changed.hasOnly(["status","decidedAt"])
+              && ((me() == r.ownerCode && n.status == "rejected")
+                || (me() == r.memberCode && n.status == "cancelled")))
+            || (me() == r.ownerCode && n.status == "approved" && n.held == true
+              && changed.hasOnly(["status","decidedAt","held"]) && paired(r,r.amountPaise)));
+      }
+      // Stale holds remain releasable even after another request replaces the head.
+      function release(r,n) {
+        let changed = n.diff(r).affectedKeys();
+        return r.status == "approved" && r.get("held",false) == true
+          && me() == r.ownerCode && n.held == false && paired(r,0-unused(r))
+          && ((n.status == "revoked" && live(r) && n.revokedAt == request.time
+              && changed.hasOnly(["status","held","revokedAt"]))
+            || (n.status == "released" && !live(r) && n.releasedAt == request.time
+              && changed.hasOnly(["status","held","releasedAt"])));
+      }
+      allow read: if googleUser() && (resource.data.ownerCode == me() || resource.data.memberCode == me());
+      allow create: if googleUser() && submit(request.resource.data);
+      allow update: if googleUser() && (request.resource.data.diff(resource.data).affectedKeys().hasAny(["transactionId"])
+          ? postedGrant(resource.data,request.resource.data,id)
+          : (decide(resource.data,request.resource.data)
+          || release(resource.data,request.resource.data))
+        && (request.resource.data.status == "released" ||
+          notified(request.resource.data.status == "cancelled" ? resource.data.ownerCode : resource.data.memberCode,
+            "access_" + request.resource.data.status)));
+    }
+
+    // Phase 7. Non-payable events, linked to one immutable access request.
+    function transactionPath(id) {
+      return /databases/$(database)/documents/transactions/$(id);
+    }
+    function paymentSlot(grant) {
+      return /databases/$(database)/documents/paymentHeads/$(grant);
+    }
+    function transactionNoticeExists(id,kind,code) {
+      let path = /databases/$(database)/documents/notifications/$(code)/items/$(id + "_" + kind);
+      return getAfter(path).data.kind == kind && getAfter(path).data.createdAt == request.time;
+    }
+    function awaitingPayment(t) {
+      return t.status == "pending" && request.time < t.createdAt + duration.value(5,"m");
+    }
+    match /paymentHeads/{grant} {
+      function pointsToNewPayment(n) {
+        let path = transactionPath(n.paymentId);
+        let t = getAfter(path).data;
+        return n.keys().hasOnly(["paymentId"]) && validId(n.paymentId) && !exists(path)
+          && t.type == "payment" && t.grantId == grant && t.memberCode == me();
+      }
+      allow get: if googleUser() && get(accessPath(grant)).data.memberCode == me();
+      allow create: if googleUser() && pointsToNewPayment(request.resource.data);
+      allow update: if googleUser() && pointsToNewPayment(request.resource.data)
+        && !awaitingPayment(get(transactionPath(resource.data.paymentId)).data);
+    }
+    match /transactions/{id} {
+      function submitPayment(t,r) {
+        return t.type == "payment" && t.merchant is string && t.merchant.trim() == t.merchant
+          && t.merchant.size() > 0 && t.amountPaise <= r.amountPaise - r.get("spentPaise",0)
+          && granted(r) && eligible(r)
+          && getAfter(paymentSlot(t.grantId)).data.paymentId == id;
+      }
+      function submitTransaction(t) {
+        let r = get(accessPath(t.grantId)).data;
+        return validId(id) && validId(t.grantId)
+          && t.keys().hasOnly(["type","grantId","ownerCode","memberCode","amountPaise","merchant","status","createdAt"])
+          && t.memberCode == me() && t.memberCode == r.memberCode && t.ownerCode == r.ownerCode
+          && t.status == "pending" && t.createdAt == request.time
+          && t.amountPaise is int && t.amountPaise > 0
+          && (t.type == "repayment"
+            ? !("merchant" in t) && t.amountPaise <= debt(r)
+            : submitPayment(t,r))
+          && transactionNoticeExists(id,t.type + "_pending",t.ownerCode);
+      }
+      function decision(t,n) {
+        let r = get(accessPath(t.grantId)).data;
+        return t.status == "pending" && me() == t.ownerCode
+          && n.diff(t).affectedKeys().hasOnly(["status","decidedAt"])
+          && n.decidedAt == request.time && n.status in ["approved","rejected"]
+          && (t.type == "repayment"
+            ? n.status == "rejected" || t.amountPaise <= debt(r)
+            : awaitingPayment(t) && granted(r) && eligible(r)
+              && get(paymentSlot(t.grantId)).data.paymentId == id)
+          && (n.status == "rejected" || getAfter(accessPath(t.grantId)).data.transactionId == id)
+          && transactionNoticeExists(id,t.type + "_" + n.status,t.memberCode);
+      }
+      allow read: if googleUser() && (resource.data.memberCode == me() || resource.data.ownerCode == me());
+      allow create: if googleUser() && submitTransaction(request.resource.data);
+      allow update: if googleUser() && decision(resource.data,request.resource.data);
+    }
+
+    match /demoDetails/{id} {
+      function synthetic(d) {
+        let c = getAfter(walletPath(id)).data;
+        return !exists(walletPath(id)) && c.ownerCode == me()
+          && d.demoExpiry is string && d.demoExpiry.matches('^SIM-(0[1-9]|1[0-2])/[0-9]{2}$')
+          && d.demoId is string && d.demoCode is string
+          && ((d.keys().hasOnly(['demoId','demoExpiry','demoCode'])
+              && d.demoId.matches('^DEMO-[A-Z]{4}-[A-Z]{4}-' + c.ending + '$')
+              && d.demoCode.matches('^SIM-[A-Z]{4}$'))
+            || (d.keys().hasOnly(['demoId','demoExpiry','demoCode','holder'])
+              && d.demoId.matches('^DEMO-00000000[0-9]{4}' + c.ending + '$')
+              && d.demoCode.matches('^SIM-[0-9]{3}$')
+              && d.holder is string && d.holder.size() <= 80
+              && d.holder.matches('^[^\\p{C}\\p{N}\\p{Zl}\\p{Zp}]*\\p{L}[^\\p{C}\\p{N}\\p{Zl}\\p{Zp}]*$')));
+      }
+      // Device authentication gates the Android UI. Rules independently check identity and current eligibility.
+      allow create: if googleUser() && validId(id) && synthetic(request.resource.data);
+      allow get: if googleUser() && get(walletPath(id)).data.status == 'active'
+        && (get(walletPath(id)).data.ownerCode == me() || memberGrant(id));
+    }
+
+    // New directory entries record the latest sharing time. Clients resolve its opaque ID with
+    // an individual preview read so the current card state is always checked.
+    function linkPath(circle, id) {
+      return /databases/$(database)/documents/circles/$(circle)/cardLinks/$(id);
+    }
+    function previewPath(circle, id) {
+      return /databases/$(database)/documents/circles/$(circle)/cardPreviews/$(id);
+    }
+    function inCircle(circle) {
+      return googleUser() && get(circlePath(circle)).data.status == 'active'
+        && get(memberPath(circle, me())).data.status == 'active';
+    }
+    function ownsBoth(circle, id) {
+      return googleUser() && validId(id) && get(circlePath(circle)).data.creatorCode == me()
+        && get(walletPath(id)).data.ownerCode == me();
+    }
+    function samePreview(p, c) {
+      return p.keys().hasOnly(['ownerCode','nickname','finish','ending','availablePaise'])
+        && (!('availablePaise' in p) || (p.availablePaise is int
+          && p.availablePaise == c.limitPaise - c.get('reservedPaise',0) - c.get('outstandingPaise',0)))
+        && p.ownerCode == c.ownerCode && p.nickname == c.nickname
+        && p.finish == c.finish && p.ending == c.ending;
+    }
+    match /circles/{circle}/cardLinks/{id} {
+      allow read: if inCircle(circle);
+      allow create: if ownsBoth(circle,id) && active(circle)
+        && request.resource.data.keys().hasOnly(['linkedAt'])
+        && request.resource.data.linkedAt == request.time
+        && get(walletPath(id)).data.status == 'active'
+        && getAfter(walletPath(id)).data.status == 'active'
+        && existsAfter(previewPath(circle,id));
+      allow delete: if ownsBoth(circle,id) && !existsAfter(previewPath(circle,id));
+    }
+    match /circles/{circle}/cardPreviews/{id} {
+      function visible(c) {
+        return c.status == 'active' && samePreview(resource.data, c);
+      }
+      function publish(c) {
+        return c.status in ['active','frozen'] && samePreview(request.resource.data, c);
+      }
+      allow get: if inCircle(circle) && exists(linkPath(circle,id)) && visible(get(walletPath(id)).data);
+      allow create, update: if ownsBoth(circle,id) && active(circle)
+        && existsAfter(linkPath(circle,id)) && publish(getAfter(walletPath(id)).data);
+      allow delete: if ownsBoth(circle,id) && !existsAfter(linkPath(circle,id));
+    }
+
+    // A private lookup context selects the relationship to check, never a grant.
+    function pendingPair(id, creator, viewer, target) {
+      let recipient = creator == viewer ? target : viewer;
+      let path = invitePath(id, recipient);
+      return (creator == viewer || creator == target) && exists(path)
+        && get(path).data.status == "pending"
+        && request.time < get(path).data.issuedAt + duration.value(7, "d");
+    }
+    function canSeeName(id, target) {
+      let group = get(circlePath(id)).data;
+      let viewer = me();
+      let first = memberPath(id, viewer);
+      let second = memberPath(id, target);
+      return group.status == "active" && (
+        (exists(first) && get(first).data.status == "active"
+          && exists(second) && get(second).data.status == "active")
+        || pendingPair(id, group.creatorCode, viewer, target));
+    }
+    match /accountIds/{uid}/nameScopes/{target} {
+      allow get: if googleUser() && uid == request.auth.uid;
+      allow create, update: if googleUser() && uid == request.auth.uid && validCode(target)
+        && request.resource.data.keys().hasOnly(["circle"])
+        && validId(request.resource.data.circle)
+        && canSeeName(request.resource.data.circle, target);
+    }
+    match /displayNames/{code} {
+      function scope() {
+        return get(/databases/$(database)/documents/accountIds/$(request.auth.uid)/nameScopes/$(code)).data.circle;
+      }
+      allow get: if googleUser() && (code == me() || canSeeName(scope(), code));
+      allow create, update: if googleUser() && code == me()
+        && request.resource.data.keys().hasOnly(["displayName"])
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName == getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.displayName;
+    }
+
+    // Recipient history. Validate the source transition in the same commit.
+    match /notifications/{recipient}/items/{event} {
+      function invitation(n, actor) {
+        let reply = n.kind in ["accepted", "declined"];
+        let path = invitePath(n.circleId, reply ? actor : recipient);
+        let i = getAfter(path).data;
+        return i.creatorCode == (reply ? recipient : actor)
+          && i.recipientCode == (reply ? actor : recipient)
+          && n.name == i.name
+          && (n.kind == "invited"
+            ? i.status == "pending" && i.issuedAt == request.time
+            : i.status == n.kind && i.decidedAt == request.time
+              && get(path).data.status == "pending");
+      }
+      function membership(n, actor) {
+        let leave = n.kind == "left";
+        let path = memberPath(n.circleId, leave ? actor : recipient);
+        let m = getAfter(path).data;
+        return m.creatorCode == (leave ? recipient : actor)
+          && m.memberCode == (leave ? actor : recipient)
+          && get(path).data.status != n.kind && m.status == n.kind
+          && m.changedAt == request.time && n.name == get(circlePath(n.circleId)).data.name;
+      }
+      function sharing(n, actor) {
+        let path = linkPath(n.circleId, n.cardId);
+        let group = get(circlePath(n.circleId)).data;
+        return validId(n.cardId) && group.creatorCode == actor && group.name == n.name
+          && group.status == "active"
+          && getAfter(memberPath(n.circleId, recipient)).data.status == "active"
+          && (n.kind == "shared" ? !exists(path) && existsAfter(path)
+            : exists(path) && !existsAfter(path));
+      }
+      function expiredInvite(n) {
+        let i = get(invitePath(n.circleId, recipient)).data;
+        return recipient == me() && n.actorCode == i.creatorCode && i.status == "pending"
+          && n.name == i.name && n.createdAt == i.issuedAt + duration.value(7, "d")
+          && n.createdAt <= request.time
+          && event == n.circleId + "_" + string(i.issuedAt.toMillis());
+      }
+      function realEvent(n, actor) {
+        return validId(event) && n.actorCode == actor && actor != recipient
+          && n.createdAt == request.time
+          && (n.kind in ["shared", "unshared"] ? sharing(n, actor)
+            : n.cardId == "" && (n.kind in ["invited", "accepted", "declined", "cancelled"]
+              ? invitation(n, actor)
+              : n.kind in ["left", "removed", "revoked"] && membership(n, actor)));
+      }
+      function transactionNotice(n,actor) {
+        let path = transactionPath(n.transactionId);
+        let t = getAfter(path).data;
+        let r = get(accessPath(t.grantId)).data;
+        let initial = t.status == "pending";
+        return validId(n.transactionId) && event == n.transactionId + "_" + n.kind
+          && n.keys().hasOnly(["kind","circleId","actorCode","name","cardId","createdAt","transactionId"])
+          && n.kind == t.type + "_" + t.status && n.createdAt == request.time
+          && n.actorCode == actor && actor == (initial ? t.memberCode : t.ownerCode)
+          && recipient == (initial ? t.ownerCode : t.memberCode)
+          && n.cardId == r.cardId && n.circleId == r.circleId
+          && n.name == get(circlePath(r.circleId)).data.name
+          && (initial ? !exists(path) : get(path).data.status == "pending");
+      }
+      function accessNotice(n,actor) {
+        let path = accessPath(n.requestId);
+        let r = getAfter(path).data;
+        let fromMember = r.status in ["pending","cancelled"];
+        return validId(n.requestId) && event == n.requestId + "_" + n.kind
+          && n.keys().hasOnly(["kind","circleId","actorCode","name","cardId","createdAt","requestId"])
+          && n.kind == "access_" + r.status && n.createdAt == request.time
+          && r.status in ["pending","approved","rejected","cancelled","revoked"]
+          && n.actorCode == actor && actor == (fromMember ? r.memberCode : r.ownerCode)
+          && recipient == (fromMember ? r.ownerCode : r.memberCode)
+          && n.cardId == r.cardId && n.circleId == r.circleId
+          && n.name == get(circlePath(r.circleId)).data.name
+          && (r.status == "pending" ? !exists(path) : get(path).data.status != r.status);
+      }
+      function validNotice(n) {
+        return validCode(recipient) && validId(n.circleId)
+          && n.keys().hasOnly(["kind","circleId","actorCode","name","cardId","createdAt"])
+          && (n.kind == "expired" ? n.cardId == "" && expiredInvite(n) : realEvent(n, me()));
+      }
+      allow read: if googleUser() && recipient == me();
+      allow create: if googleUser() && ("transactionId" in request.resource.data
+        ? transactionNotice(request.resource.data,me()) : "requestId" in request.resource.data
+        ? accessNotice(request.resource.data,me()) : validNotice(request.resource.data));
+      allow update: if googleUser() && recipient == me()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["readAt"])
+        && request.resource.data.readAt == request.time;
+    }
+
+    // One debt per grant. A zero crossing adds or removes one due date and one circle hold.
+    function pairPath(r) {
+      return /databases/$(database)/documents/debtPairs/$(r.memberCode + "_" + r.ownerCode);
+    }
+    function currentWithOwner(r) {
+      let pair = get(pairPath(r));
+      return pair == null || pair.data.dues.size() == 0
+        || request.time < pair.data.dues[0] + duration.value(1,"d");
+    }
+    function debt(r) {
+      return r.get("spentPaise",0) - r.get("repaidPaise",0);
+    }
+    function unused(r) {
+      return r.amountPaise - r.get("spentPaise",0);
+    }
+    function crosses(r,n) {
+      return (debt(r) == 0) != (debt(n) == 0);
+    }
+    // All derived writes must name a newly approved transaction in this same commit.
+    function posting(n,r) {
+      let path = transactionPath(n.transactionId);
+      let t = get(path).data;
+      return validId(n.transactionId) && validId(n.grantId) && t.grantId == n.grantId
+        && t.status == "pending" && getAfter(path).data.status == "approved"
+        && r.ownerCode == me();
+    }
+    function postedGrant(r,n,id) {
+      let path = transactionPath(n.transactionId);
+      let t = get(path).data;
+      let w = getAfter(walletPath(r.cardId)).data;
+      return r.ownerCode == me() && t.grantId == id && t.status == "pending"
+        && getAfter(path).data.status == "approved"
+        && w.transactionId == n.transactionId && w.grantId == id
+        && (!crosses(r,n) || (getAfter(holdPath(r.circleId)).data.transactionId == n.transactionId
+          && getAfter(pairPath(r)).data.transactionId == n.transactionId))
+        && (t.type == "payment"
+          ? n.diff(r).affectedKeys().hasOnly(["transactionId","spentPaise"])
+            && n.spentPaise is int && n.spentPaise == r.get("spentPaise",0) + t.amountPaise
+            && n.spentPaise <= r.amountPaise
+          : n.diff(r).affectedKeys().hasOnly(["transactionId","repaidPaise"])
+            && n.repaidPaise is int && n.repaidPaise == r.get("repaidPaise",0) + t.amountPaise
+            && debt(n) >= 0);
+    }
+    function postedCard(old,n,id) {
+      let r = get(accessPath(n.grantId)).data;
+      let after = getAfter(accessPath(n.grantId)).data;
+      return n.diff(old).affectedKeys().hasOnly(["transactionId","grantId","reservedPaise","outstandingPaise"])
+        && r.cardId == id && posting(n,r)
+        && n.reservedPaise is int && n.reservedPaise >= 0
+        && n.outstandingPaise is int && n.outstandingPaise >= 0
+        && n.reservedPaise == old.get("reservedPaise",0) - (unused(r) - unused(after))
+        && n.outstandingPaise - old.get("outstandingPaise",0) == debt(after) - debt(r)
+        && n.reservedPaise <= n.limitPaise - n.outstandingPaise;
+    }
+    match /settlementHolds/{circle} {
+      function sync(n,old) {
+        let r = get(accessPath(n.grantId)).data;
+        let after = getAfter(accessPath(n.grantId)).data;
+        let member = r.memberCode;
+        let count = old.get(member,0) + (debt(r) == 0 ? 1 : -1);
+        return n.keys().hasOnly(["grantId","transactionId","members"])
+          && posting(n,r) && r.circleId == circle && crosses(r,after)
+          && n.members.diff(old).affectedKeys().hasOnly([member])
+          && (count == 0 ? !(member in n.members) : count > 0 && n.members[member] is int && n.members[member] == count);
+      }
+      allow get: if googleUser() && get(circlePath(circle)).data.creatorCode == me();
+      allow create: if googleUser() && sync(request.resource.data,{});
+      allow update: if googleUser() && sync(request.resource.data,resource.data.members);
+    }
+    match /debtPairs/{key} {
+      // Keep equal dates for distinct grants. Verify the entire unchanged prefix and suffix.
+      function inserted(shorter,longer,i,due) {
+        let size = shorter.size();
+        return i is int && i >= 0 && i <= size && longer.size() == size + 1
+          && longer[i] == due && (i == 0 || shorter[i-1] <= due)
+          && (i == size || due <= shorter[i])
+          && (i == 0 || shorter[0:i] == longer[0:i])
+          && (i == size || shorter[i:size] == longer[(i+1):(size+1)]);
+      }
+      function sync(n,old) {
+        let r = get(accessPath(n.grantId)).data;
+        let after = getAfter(accessPath(n.grantId)).data;
+        return n.keys().hasOnly(["grantId","transactionId","dues","index"])
+          && posting(n,r) && key == r.memberCode + "_" + r.ownerCode
+          && n.dues is list && crosses(r,after)
+          && (debt(r) == 0 ? inserted(old,n.dues,n.index,r.returnAt)
+            : inserted(n.dues,old,n.index,r.returnAt));
+      }
+      allow get: if googleUser() && (key.matches("^" + me() + "_CC-[A-Z0-9]{8}$")
+        || key.matches("^CC-[A-Z0-9]{8}_" + me() + "$"));
+      allow create: if googleUser() && sync(request.resource.data,[]);
+      allow update: if googleUser() && sync(request.resource.data,resource.data.dues);
+    }
+  }
+}
